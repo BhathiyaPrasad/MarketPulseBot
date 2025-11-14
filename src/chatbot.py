@@ -50,11 +50,17 @@ class EconNewsChatbot:
         snippets = self.retriever.query(question, top_k=top_k)
         
         # If no relevant articles found and fetch_fresh is True, fetch new articles based on question
-        if not snippets and fetch_fresh:
-            print(f"No relevant articles found for '{question}', fetching fresh articles...")
+        # Also fetch fresh if it's a data query (price, rate, etc.) to get latest info
+        is_data_query = self._is_data_query(question)
+        should_fetch = fetch_fresh and (not snippets or is_data_query)
+        
+        if should_fetch:
+            print(f"{'Data query detected' if is_data_query else 'No relevant articles found'} for '{question}', fetching fresh articles...")
             # Build a smart search query from the question
             search_query = self._build_search_query(question)
-            fresh_articles = self.fetcher.fetch(query=search_query, max_articles=10)
+            # Fetch more articles for data queries to increase chances of finding the specific info
+            max_articles = 15 if is_data_query else 10
+            fresh_articles = self.fetcher.fetch(query=search_query, max_articles=max_articles)
             
             if fresh_articles:
                 print(f"Fetched {len(fresh_articles)} fresh articles for query: {search_query}")
@@ -74,6 +80,17 @@ class EconNewsChatbot:
         summary = self._summarise(snippets, question)
         source_list = [snippet.article.url for snippet in snippets]
         return Answer(text=summary, sources=source_list)
+
+    def _is_data_query(self, question: str) -> bool:
+        """Check if the question is asking for specific data (price, rate, value, etc.)."""
+        data_keywords = [
+            "price", "current price", "cost", "value", "rate", "interest rate",
+            "exchange rate", "market cap", "volume", "trading", "quote",
+            "how much", "what is the price", "what's the price", "worth",
+            "trading at", "currently", "now", "today"
+        ]
+        question_lower = question.lower()
+        return any(keyword in question_lower for keyword in data_keywords)
 
     def _build_search_query(self, question: str) -> str:
         """Build an optimized search query from the user's question."""
@@ -95,11 +112,22 @@ class EconNewsChatbot:
             if abbrev in question_lower:
                 expanded_terms.append(expansion)
         
+        # Check if this is a data query (price, rate, etc.)
+        is_data_query = self._is_data_query(question)
+        
         # Build the search query
-        if expanded_terms:
-            search_query = f"{question} {' '.join(expanded_terms)} economic news"
+        if is_data_query:
+            # For data queries, make it more specific and add "current" or "today"
+            if expanded_terms:
+                search_query = f"{question} {' '.join(expanded_terms)} current price today"
+            else:
+                search_query = f"{question} current price today"
         else:
-            search_query = f"{question} economic news"
+            # For general queries, use economic news
+            if expanded_terms:
+                search_query = f"{question} {' '.join(expanded_terms)} economic news"
+            else:
+                search_query = f"{question} economic news"
         
         return search_query
 
@@ -150,7 +178,36 @@ class EconNewsChatbot:
 
         client = OpenAI(api_key=self.openai_api_key)
 
-        prompt = f"""You are an economic news assistant. Based on the following recent economic news articles, provide a clear and concise answer to the user's question.
+        # Check if this is a data query
+        is_data_query = self._is_data_query(question)
+        
+        if is_data_query:
+            # For data queries, focus on extracting specific numbers and facts
+            system_prompt = """You are a financial data assistant. Extract and provide specific, accurate information from the provided articles. 
+            Focus on exact numbers, prices, rates, percentages, and current values. Be precise and include units (USD, %, etc.)."""
+            
+            user_prompt = f"""Extract the exact information requested from the following articles. If the user is asking for a price, rate, or specific value, provide that exact number with units.
+
+User's question: {question}
+
+Recent articles and data:
+{context}
+
+Instructions:
+- Extract the EXACT information requested (e.g., if asking for price, provide the specific price with currency)
+- Include the most recent/relevant data point
+- If multiple values are mentioned, use the most current one
+- Include units (USD, %, etc.)
+- Be direct and precise - start with the answer immediately
+- If the exact information isn't available, say so clearly but provide the closest available information
+- Include the source and date if available
+
+Your answer (be direct and specific):"""
+        else:
+            # For general queries, use the standard approach
+            system_prompt = "You are a helpful economic news assistant that provides clear, accurate answers based on recent news articles."
+            
+            user_prompt = f"""Based on the following recent economic news articles, provide a clear and concise answer to the user's question.
 
 User's question: {question}
 
@@ -170,11 +227,11 @@ Your answer:"""
         response = client.chat.completions.create(
             model="gpt-3.5-turbo",
             messages=[
-                {"role": "system", "content": "You are a helpful economic news assistant that provides clear, accurate answers based on recent news articles."},
-                {"role": "user", "content": prompt}
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
             ],
             max_tokens=500,
-            temperature=0.7,
+            temperature=0.3 if is_data_query else 0.7,  # Lower temperature for more precise data extraction
         )
 
         answer = response.choices[0].message.content.strip()
